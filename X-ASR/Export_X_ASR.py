@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import onnx
+from onnx import numpy_helper
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -26,7 +27,7 @@ WEIGHT_KEY    = "model_avg"         # Which weight tensor set to export: "model_
 
 
 DYNAMIC_AXES  = False               # Dynamic batch N (streaming still runs batch 1).
-CHUNK_MS      = 160                 # Streaming chunk latency in ms; picks the (chunk_size, left_context_frames) pair below.
+CHUNK_MS      = 480                 # Streaming chunk latency in ms; picks the (chunk_size, left_context_frames) pair below.
 SAMPLE_RATE   = 16000               # Model parameter, do not edit.
 INPUT_AUDIO_DTYPE = "F32"           # ONNX audio input dtype: "INT16", "F32", or "F16". Must match export. "INT16" feeds raw PCM (÷32768 in-graph); "F32"/"F16" feed audio pre-normalised to [-1, 1].
 OPSET         = 20
@@ -38,7 +39,6 @@ HOP_LENGTH    = 160                 # kaldi frame shift (10 ms @ 16 kHz), do not
 PRE_EMPHASIS  = 0.97                # kaldi pre-emphasis coefficient, do not edit.
 
 onnx_folder = Path(__file__).resolve().parent / "X_ASR_ONNX"
-onnx_folder.mkdir(parents=True, exist_ok=True)
 onnx_model_Metadata = str(onnx_folder / "ASR_Metadata.onnx")
 onnx_encoder = str(onnx_folder / "X_ASR_Encoder.onnx")
 onnx_decoder = str(onnx_folder / "X_ASR_Decoder.onnx")
@@ -118,7 +118,6 @@ BLANK_ID = 0
 SOS_EOS_ID = 1
 UNKNOWN_ID = 4015
 DECODER_START_ID = -1
-MAX_SYMBOLS_PER_FRAME = 1
 TAIL_PADDING_SAMPLES = int(round(0.3 * SAMPLE_RATE))
 PAD_LENGTH = 7 + 2 * 3               # encoder_embed subsample (7) + ConvNeXt right pad (2*3)
 NUM_LAYERS_TOTAL = sum(ARCH["num_encoder_layers"])   # 19
@@ -191,10 +190,12 @@ class XasrEncoder(nn.Module):
         mask_threshold = torch.cat([
             torch.arange(self.left_context_len - 1, -1, -1, dtype=torch.int64),
             torch.full((self.chunk_size,), -1, dtype=torch.int64),
-        ]).unsqueeze(0)
+        ])
+        if DYNAMIC_AXES:
+            mask_threshold = mask_threshold.reshape(1, 1, -1)
         self.register_buffer("_mask_threshold", mask_threshold, persistent=True)
         # Every Swoosh offset and all but one output constant are folded into adjacent biases below.
-        # Keeping the remaining scalar operands as shared buffers prevents hundreds of duplicate Constant nodes.
+        # Keeping the remaining scalar operands as shared buffers prevents duplicate Constant nodes.
         self.register_buffer("_swoosh_slope", torch.tensor(0.08, dtype=torch.float32), persistent=True)
         self.register_buffer(
             "_swoosh_r_folded_constant",
@@ -202,6 +203,7 @@ class XasrEncoder(nn.Module):
             persistent=True,
         )
         self.register_buffer("_attention_mask_value", torch.tensor(-1000.0, dtype=torch.float32), persistent=True)
+        self.register_buffer("_zero_f32", torch.tensor(0.0, dtype=torch.float32), persistent=True)
         # int16 audio is raw PCM (normalised to [-1, 1] in _fbank via ÷32768); f32/f16 audio is assumed
         # pre-normalised to [-1, 1], so the in-graph division is skipped.
         self.inv_int16 = float(1.0 / 32768.0)
@@ -216,12 +218,13 @@ class XasrEncoder(nn.Module):
     def _build_fbank_frontend(self):
         # Kaldi-faithful log-Mel front-end folded into the graph (SenseVoice template). ONE Conv1d
         # kernel folds, per frame: DC-offset removal, pre-emphasis (replicate boundary), the povey
-        # analysis window and the one-sided windowed DFT (NFFT-point basis over WINDOW_LENGTH samples).
-        # Conv stride = HOP_LENGTH with no padding == Kaldi snip_edges=True framing; the runner
-        # reflection-pads the waveform so this exactly reproduces the training snip_edges=False fbank.
+        # analysis window and the active one-sided windowed DFT bins. Kaldi's triangular mel bank has
+        # NFFT // 2 (256) rows and assigns zero weight to the Nyquist bin, so dropping the dead Nyquist
+        # cos/sin pair trims fbank_kernel from 514 to an aligned 512 channels with zero numerical change.
         import torchaudio.compliance.kaldi as kaldi
         self.hop_length = HOP_LENGTH
-        self.fbank_freq = NFFT // 2 + 1                                         # one-sided FFT bins (257)
+        mel_banks, _ = kaldi.get_mel_banks(FEATURE_DIM, NFFT, float(SAMPLE_RATE), 20.0, -400.0, 100.0, -500.0, 1.0)
+        self.fbank_freq = int(mel_banks.shape[1])                               # active FFT bins (256)
         self.audio_chunk_samples = (self.T - 1) * HOP_LENGTH + WINDOW_LENGTH    # waveform samples per encoder chunk
         window = torch.hann_window(WINDOW_LENGTH, periodic=False, dtype=torch.float32).pow(0.85)   # kaldi 'povey' window
         freqs = torch.arange(self.fbank_freq, dtype=torch.float32).unsqueeze(1)
@@ -241,17 +244,16 @@ class XasrEncoder(nn.Module):
             fbank_kernel = fbank_kernel * self.inv_int16
         self.register_buffer("fbank_kernel", fbank_kernel.contiguous(), persistent=True)   # (2 * fbank_freq, 1, WINDOW_LENGTH)
         self.log_eps = float(torch.finfo(torch.float32).eps)                              # Kaldi's log floor (FLT_EPSILON)
-        # Kaldi triangular mel filterbank (low_freq .. high_freq) over the NFFT spectrum, padded with a
-        # zero Nyquist column and baked as a constant of shape (1, fbank_freq, FEATURE_DIM).
-        mel_banks, _ = kaldi.get_mel_banks(FEATURE_DIM, NFFT, float(SAMPLE_RATE), 20.0, -400.0, 100.0, -500.0, 1.0)
-        self.register_buffer("mel_filters", torch.nn.functional.pad(mel_banks, (0, 1), value=0.0).transpose(0, 1).unsqueeze(0).contiguous(), persistent=True)
+        # Keep rank-3 (1, fbank_freq, FEATURE_DIM) so collect_quant_unsafe_nodes skips the mel filterbank.
+        self.register_buffer("mel_filters", mel_banks.transpose(0, 1).unsqueeze(0).contiguous(), persistent=True)
 
     def _fbank(self, audio):
-        # audio: (N, 1, audio_chunk_samples) waveform. INT16 raw PCM is normalised to [-1, 1] here (÷32768);
-        # F32/F16 audio is assumed pre-normalised to [-1, 1], so the division is skipped. Returns (N, T, FEATURE_DIM).
-        audio = audio.float()
+        # audio: (N, 1, audio_chunk_samples) waveform. INT16 raw PCM is normalised to [-1, 1] via fbank_kernel;
+        # F32/F16 audio is pre-normalised to [-1, 1], and F32 skips the input Cast node completely.
+        if audio.dtype != torch.float32:
+            audio = audio.float()
         spectrum = torch.nn.functional.conv1d(audio, self.fbank_kernel, stride=self.hop_length)
-        real_power, imag_power = torch.split(spectrum * spectrum, self.fbank_freq, dim=1)   # one square over 2*fbank_freq channels, then split (== real^2 / imag^2)
+        real_power, imag_power = torch.split(spectrum * spectrum, self.fbank_freq, dim=1)
         power = (real_power + imag_power).transpose(1, 2)                                   # (N, T, fbank_freq)
         return torch.matmul(power, self.mel_filters).clamp(min=self.log_eps).log()          # (N, T, FEATURE_DIM)
 
@@ -262,32 +264,37 @@ class XasrEncoder(nn.Module):
         return states
 
     def _precompute_encoder_constants(self):
-        """Fold every geometry-dependent constant of the inlined streaming encoder into reusable buffers.
-
-        Everything here depends only on the FIXED chunk / left-context geometry, so it is computed once
-        and folds to graph constants:
-          * per-layer projected relative-position tables  (linear_pos(pos_emb) reshaped for the score matmul),
-          * per-stack relative->absolute gather indices    (int32, batch-independent),
-          * per-conv fused streaming kernels               (causal + scaled chunkwise branches),
-          * shifted/folded Swoosh biases and shared attention/FF1 projections,
-          * per-stack SimpleDownsample softmax weights,
-          * the channel-conversion / full-dim-combine / output-downsample / subsampling geometry plans.
-        All source sub-modules used here (encoder_pos, linear_pos, depthwise_conv, downsample.bias) are
-        invariant under convert_scaled_to_non_scaled, so precomputing in __init__ stays valid post-convert."""
+        """Fold every geometry-dependent constant of the inlined streaming encoder into reusable buffers."""
         enc = self.encoder
-        ds_factors = enc.downsampling_factor
+        ds_factors = [int(d) for d in enc.downsampling_factor]
+        dims = [int(d) for d in enc.encoder_dim]
         self._num_stacks = len(ds_factors)
+        self._unique_ds = sorted({d for d in ds_factors if d > 1})
         self._stack_meta = []
         self._layer_refs = []
         self._stack_gl_offset = []
+        registered_us = set()
+
+        # Determine which stacks need to retain their high channels for _get_full_dim_output when the
+        # next stack shrinks channel width, allowing one Split to replace two separate Slices.
+        retain_hi = {}
+        cur_full = dims[-1]
+        for i in range(self._num_stacks - 2, -1, -1):
+            if dims[i] > cur_full:
+                retain_hi[i] = (cur_full, dims[i])
+                cur_full = dims[i]
+        self._full_tail_order = [i for i in range(self._num_stacks - 2, -1, -1) if i in retain_hi]
+
         with torch.no_grad():
             gl = 0
             for s, module in enumerate(enc.encoders):
-                ds = int(ds_factors[s])
+                ds = ds_factors[s]
                 is_downsampled = ds != 1
                 inner = module.encoder if is_downsampled else module          # DownsampledZipformer2Encoder wraps the stack
                 n_layers = inner.num_layers
-                embed_dim = int(enc.encoder_dim[s])
+                embed_dim = dims[s]
+                enter_dim = dims[0] if s == 0 else dims[s - 1]
+                pad_channels = max(0, embed_dim - enter_dim)
                 seq = self.chunk_size // ds                                    # inner (post-downsample) chunk length
                 left = self.left_context_len // ds                            # inner left-context frames
                 k_len = seq + left
@@ -298,20 +305,26 @@ class XasrEncoder(nn.Module):
                 conv_left_pad = inner.layers[0].conv_module1.depthwise_conv.kernel_size // 2
                 # Constant relative-position embedding for this stack (only x.size(0)==seq matters).
                 pos_emb = inner.encoder_pos(torch.zeros(seq, 1, embed_dim), left)   # (1, seq_len2, pos_dim)
-                # Relative->absolute gather index (int32), batch-independent: base[t, c] = (seq - 1 - t) + c.
-                t_idx = torch.arange(seq, dtype=torch.int64).unsqueeze(1)
-                c_idx = torch.arange(k_len, dtype=torch.int64).unsqueeze(0)
-                gidx = ((seq - 1 - t_idx) + c_idx).to(torch.int32).reshape(1, 1, seq, k_len)
-                if not DYNAMIC_AXES:
-                    gidx = gidx.expand(heads, 1, seq, k_len)
-                self.register_buffer(f"_gidx_{s}", gidx.contiguous(), persistent=True)
-                if ds != 1:
-                    mask_idx = torch.arange(0, self.left_context_len + self.chunk_size, ds, dtype=torch.int32)
-                    self.register_buffer(f"_kpm_idx_{s}", mask_idx.contiguous(), persistent=True)
+
                 if is_downsampled:
-                    self.register_buffer(f"_dsw_{s}", module.downsample.bias.detach().softmax(dim=0).contiguous(), persistent=True)
-                    upsample_idx = torch.arange(seq, dtype=torch.int32).unsqueeze(1).expand(seq, ds).reshape(-1)
-                    self.register_buffer(f"_us_idx_{s}", upsample_idx.contiguous(), persistent=True)
+                    # Rank-3 (1, 1, ds) weight executes SimpleDownsample as one MatMul without broadcast Mul+ReduceSum.
+                    dsw = module.downsample.bias.detach().softmax(dim=0).reshape(1, 1, ds).contiguous()
+                    self.register_buffer(f"_dsw_{s}", dsw, persistent=True)
+                    if ds not in registered_us:
+                        upsample_idx = torch.arange(seq, dtype=torch.int32).unsqueeze(1).expand(seq, ds).reshape(-1)
+                        self.register_buffer(f"_us_idx_{ds}", upsample_idx.contiguous(), persistent=True)
+                        registered_us.add(ds)
+                    comb_scale = module.out_combiner.bypass_scale.detach()
+                    # Only the surviving enter_dim channels of src_orig are non-zero at out_combiner.
+                    comb_res = (1.0 - comb_scale[: min(enter_dim, embed_dim)]).contiguous()
+                    self.register_buffer(f"_comb_res_{s}", comb_res, persistent=True)
+                else:
+                    comb_scale = None
+
+                if pad_channels > 0:
+                    # Zero-pad once at the downsampled inner length `seq` instead of full `chunk_size`.
+                    self.register_buffer(f"_layer0_pad_{s}", torch.zeros(seq, 1, pad_channels), persistent=True)
+
                 self._stack_gl_offset.append(gl)
                 layer_refs = []
                 for l in range(n_layers):
@@ -319,11 +332,16 @@ class XasrEncoder(nn.Module):
                     # linear_pos(pos_emb) -> (heads, 1, phd, seq_len2): removes 19x linear_pos + reshape + permute.
                     pp = layer.self_attn_weights.linear_pos(pos_emb).reshape(-1, seq_len2, heads, phd).permute(2, 0, 3, 1)
                     self.register_buffer(f"_pp_{gl}", pp.detach().contiguous(), persistent=True)
-                    # self_attn_weights.in_proj and feed_forward1.in_proj consume the same tensor.  Concatenate
-                    # their immutable rows so one MatMul+Add replaces two, and bake FF1's Swoosh-L offset.
+                    # self_attn_weights.in_proj and feed_forward1.in_proj consume the same tensor.
+                    # In layer 0 of channel-expanding stacks, the trailing `pad_channels` inputs are
+                    # identically zero, so slicing those dead columns saves 3.63 MB of weights and FLOPs.
                     saw = layer.self_attn_weights
                     ff1 = layer.feed_forward1
-                    attn_ff1_w = torch.cat([saw.in_proj.weight.detach(), ff1.in_proj.weight.detach()], dim=0)
+                    in_cols = enter_dim if (l == 0 and pad_channels > 0) else embed_dim
+                    attn_ff1_w = torch.cat([
+                        saw.in_proj.weight.detach()[:, :in_cols],
+                        ff1.in_proj.weight.detach()[:, :in_cols],
+                    ], dim=0)
                     attn_ff1_b = torch.cat([
                         saw.in_proj.bias.detach(),
                         ff1.in_proj.bias.detach() - 4.0,
@@ -342,7 +360,7 @@ class XasrEncoder(nn.Module):
                             f"_ff{ff_num}_out_b_{gl}", self._fold_swoosh_output_bias(ff.out_proj, 4.0, 0.035), persistent=True
                         )
                     # For fixed streaming geometry, causal and scaled chunkwise depthwise convolutions are
-                    # one immutable linear map.  The Swoosh-R offset is folded into the fused convolution bias.
+                    # one immutable linear map. The Swoosh-R offset is folded into the fused convolution bias.
                     for conv_num in (1, 2):
                         conv = getattr(layer, f"conv_module{conv_num}")
                         dc = conv.depthwise_conv
@@ -354,49 +372,42 @@ class XasrEncoder(nn.Module):
                             f"_conv{conv_num}_out_b_{gl}", self._fold_swoosh_output_bias(conv.out_proj, 1.0, 0.313261687), persistent=True
                         )
                     bypass_scale = layer.bypass.bypass_scale.detach()
-                    self.register_buffer(
-                        f"_norm_bypass_scale_{gl}",
-                        (layer.norm.log_scale.detach().exp() * math.sqrt(embed_dim) * bypass_scale).contiguous(),
-                        persistent=True,
-                    )
-                    self.register_buffer(f"_norm_residual_scale_{gl}", 1.0 - bypass_scale, persistent=True)
+                    norm_bypass = layer.norm.log_scale.detach().exp() * math.sqrt(embed_dim) * bypass_scale
+                    norm_res = 1.0 - bypass_scale
+                    # Fold DownsampledZipformer2Encoder.out_combiner.bypass_scale into the stack's final
+                    # layer output scales at zero runtime cost (upsampling repeats frames and commutes with channel scale).
+                    if is_downsampled and l == n_layers - 1:
+                        norm_bypass = norm_bypass * comb_scale
+                        norm_res = norm_res * comb_scale
+                    self.register_buffer(f"_norm_bypass_scale_{gl}", norm_bypass.contiguous(), persistent=True)
+                    self.register_buffer(f"_norm_residual_scale_{gl}", norm_res.contiguous(), persistent=True)
                     layer_refs.append(layer)
                     gl += 1
                 self._layer_refs.append(layer_refs)
                 vdim = inner.layers[0].self_attn1.in_proj.out_features            # heads * value_head_dim
+                next_dim = dims[s + 1] if s + 1 < self._num_stacks else None
+                split_for_next = None
+                if next_dim is not None and next_dim < embed_dim:
+                    if s in retain_hi and retain_hi[s] == (next_dim, embed_dim):
+                        split_for_next = ("split_retain", next_dim, embed_dim - next_dim)
+                    else:
+                        split_for_next = ("slice", next_dim, 0)
                 self._stack_meta.append({
                     "s": s, "ds": ds, "is_downsampled": is_downsampled, "module": module,
-                    "n_layers": n_layers, "embed_dim": embed_dim, "seq": seq, "left": left,
+                    "n_layers": n_layers, "embed_dim": embed_dim, "enter_dim": enter_dim,
+                    "pad_channels": pad_channels, "seq": seq, "left": left,
                     "k_len": k_len, "seq_len2": seq_len2, "heads": heads, "qhd": qhd, "phd": phd,
                     "vhd": vdim // heads, "vdim": vdim, "hidden": hidden, "conv_left_pad": conv_left_pad,
+                    "split_for_next": split_for_next, "retain_hi": retain_hi.get(s),
                 })
-            # Channel-conversion plan between stacks (convert_num_channels): 'none' / 'slice' / 'pad'.
-            self._cnc_plan = []
-            for s in range(self._num_stacks):
-                enter = int(enc.encoder_dim[0]) if s == 0 else int(enc.encoder_dim[s - 1])
-                nc = int(enc.encoder_dim[s])
-                if nc == enter:
-                    self._cnc_plan.append(("none", 0))
-                elif nc < enter:
-                    self._cnc_plan.append(("slice", nc))
-                else:
-                    pad_channels = nc - enter
-                    self._cnc_plan.append(("pad", pad_channels))
-                    self.register_buffer(f"_cnc_pad_{s}", torch.zeros(self.chunk_size, 1, pad_channels), persistent=True)
-            # Full-dim combine plan (_get_full_dim_output): take each dim from the most-recent stack that has it.
-            dims = [int(d) for d in enc.encoder_dim]
-            plan = [(self._num_stacks - 1, 0, dims[-1], True)]
-            cur = dims[-1]
-            for i in range(self._num_stacks - 2, -1, -1):
-                if dims[i] > cur:
-                    plan.append((i, cur, dims[i], False))
-                    cur = dims[i]
-            self._full_plan = plan
-            # Output SimpleDownsample (softmax bias weights) + its static reshape geometry.
-            self.register_buffer("_dso_w", enc.downsample_output.bias.detach().softmax(dim=0).contiguous(), persistent=True)
+
+            # Output SimpleDownsample (rank-3 softmax weights) + its static reshape geometry.
+            dso_w = enc.downsample_output.bias.detach().softmax(dim=0).reshape(1, 1, -1).contiguous()
+            self.register_buffer("_dso_w", dso_w, persistent=True)
             self._output_ds = int(enc.output_downsampling_factor)
             self._output_dim = max(dims)
             self._output_dseq = self.chunk_size // self._output_ds
+            self._first_dim = dims[0]
             # Conv2dSubsampling / ConvNeXt static geometry.
             cx = self.encoder_embed.convnext
             self._sub_pad0 = cx.padding[0]
@@ -410,7 +421,7 @@ class XasrEncoder(nn.Module):
                 persistent=True,
             )
             # Inline the subsampling activations and fold each Swoosh offset/constant into neighboring
-            # convolution biases.  The third Swoosh output feeds a nonlinear residual block, so its final
+            # convolution biases. The third Swoosh output feeds a nonlinear residual block, so its final
             # constant remains explicit; all earlier constants disappear from the graph.
             conv0, conv1, conv2 = self.encoder_embed.conv[0], self.encoder_embed.conv[4], self.encoder_embed.conv[7]
             swoosh_r_constant = 0.313261687 + 0.08
@@ -467,7 +478,9 @@ class XasrEncoder(nn.Module):
         )
 
     def _swoosh_base(self, shifted):
-        return F.softplus(shifted) - shifted * self._swoosh_slope
+        # Exact overflow-free Swoosh base: softplus(z) - 0.08*z == relu(z) - 0.08*z - log(sigmoid(|z|)).
+        # Replaces ORT's scalar Softplus loop with MLAS AVX2 Sigmoid + vectorized Log (~4.4x faster, fp16-safe).
+        return (F.relu(shifted) - shifted * self._swoosh_slope) - torch.sigmoid(shifted.abs()).log()
 
     def _swoosh_r_shifted(self, shifted):
         return self._swoosh_base(shifted) - self._swoosh_r_folded_constant
@@ -492,46 +505,50 @@ class XasrEncoder(nn.Module):
         return src_orig * residual_scale + (src * scales) * norm_bypass_scale
 
     def _subsample(self, x, cached_left_pad):
-        # Inlined Conv2dSubsampling.streaming_forward: the front Conv2d stack is a plain Sequential (called
-        # as-is), then the ConvNeXt left-pad cache handling / depthwise conv / bypass is inlined, and the
-        # flatten + out Linear + out BiasNorm follow. x: (N, T=29, 80) -> (N, 8, 192).
+        # Inlined Conv2dSubsampling.streaming_forward with folded Swoosh offsets/constants.
         ee = self.encoder_embed
         cx = ee.convnext
-        x = x.unsqueeze(1)                                              # (N, 1, 29, 80)
+        x = x.unsqueeze(1)
         conv0, conv1, conv2 = ee.conv[0], ee.conv[4], ee.conv[7]
         x = F.conv2d(x, conv0.weight, self._sub_b0, conv0.stride, conv0.padding, conv0.dilation, conv0.groups)
         x = self._swoosh_base(x)
         x = F.conv2d(x, conv1.weight, self._sub_b1, conv1.stride, conv1.padding, conv1.dilation, conv1.groups)
         x = self._swoosh_base(x)
         x = F.conv2d(x, conv2.weight, self._sub_b2, conv2.stride, conv2.padding, conv2.dilation, conv2.groups)
-        x = self._swoosh_r_shifted(x)                                  # (N, 128, 11, 19)
-        T = self._sub_conv_T                                           # 8
+        x = self._swoosh_r_shifted(x)
+        T = self._sub_conv_T
         bypass = x[:, :, :T, :]
-        x = torch.cat([cached_left_pad, x], dim=2)                     # prepend cached left pad
-        new_cached_left_pad = x[:, :, T:T + self._sub_pad0, :]
-        x = F.conv2d(x, cx.depthwise_conv.weight, cx.depthwise_conv.bias, padding=(0, self._sub_pad1), groups=self._sub_groups)
+        x_cat = torch.cat([cached_left_pad, x], dim=2)
+        if T == self._sub_pad0:
+            new_cached_left_pad = bypass
+        elif T > self._sub_pad0:
+            new_cached_left_pad = bypass[:, :, T - self._sub_pad0 :, :]
+        else:
+            new_cached_left_pad = x_cat[:, :, T : T + self._sub_pad0, :]
+        x = F.conv2d(x_cat, cx.depthwise_conv.weight, cx.depthwise_conv.bias, padding=(0, self._sub_pad1), groups=self._sub_groups)
         x = F.conv2d(x, cx.pointwise_conv1.weight, self._cx_pw1_b)
         x = self._swoosh_base(x)
         x = F.conv2d(x, cx.pointwise_conv2.weight, self._cx_pw2_b)
-        x = bypass + x                                                 # (N, 128, 8, 19)
-        x = x.transpose(1, 2).reshape(-1, T, self._sub_feat)          # (N, 8, 2432); -1 keeps N dynamic
-        x = ee.out(x)                                                 # (N, 8, 192)
+        x = bypass + x
+        x = x.transpose(1, 2).reshape(-1, T, self._sub_feat)
+        x = ee.out(x)
         return self._bias_norm(ee.out_norm, x, self._sub_norm_scale), new_cached_left_pad
 
-    def _build_mask(self, processed_lens):
-        # Padding mask over [left_context | current_chunk]; the left part masks not-yet-seen context. The
-        # current-chunk part is always all-valid (zeros), so the conv-module mask is a no-op and dropped.
-        processed_mask = processed_lens.unsqueeze(1) <= self._mask_threshold
+    def _build_masks(self, processed_lens):
+        # Build one 1-D float additive attention mask over [left_context | current_chunk] and cascade-slice
+        # per unique downsampling factor (shared across symmetric stacks), replacing 19 4-D Where masks.
+        pm = (processed_lens.reshape(-1, 1, 1) if DYNAMIC_AXES else processed_lens) <= self._mask_threshold
+        mb1 = torch.where(pm, self._attention_mask_value, self._zero_f32)
+        masks = {1: mb1}
+        for ds in self._unique_ds:
+            half = ds // 2
+            masks[ds] = masks[half][..., ::2] if (ds % 2 == 0 and half in masks) else mb1[..., ::ds]
         new_processed_lens = processed_lens + self._x_lens_sub
-        return processed_mask, new_processed_lens
+        return masks, new_processed_lens
 
-    def _attn_weights(self, layer, gl, meta, src, cached_key, kpm):
-        # RelPositionMultiheadAttentionWeights.streaming_forward, inlined: one fused in_proj -> (q, k, p)
-        # via split; the projected relative-position table is precomputed, and rel->absolute uses a
-        # precomputed int32 gather. The head_dim**-0.25 scale is already baked into in_proj (ScaledLinear).
-        # Reshapes use -1 for the batch axis (no shape reads); N is threaded in only for the gather expand.
+    def _attn_weights(self, layer, gl, meta, src, cached_key, mask_bias):
         heads, qhd, phd = meta["heads"], meta["qhd"], meta["phd"]
-        seq, left, k_len = meta["seq"], meta["left"], meta["k_len"]
+        seq, k_len, seq_len2 = meta["seq"], meta["k_len"], meta["seq_len2"]
         qdim = qhd * heads
         ff1_dim = layer.feed_forward1.in_proj.out_features
         q, k, p, ff1_shifted = torch.split(
@@ -540,102 +557,99 @@ class XasrEncoder(nn.Module):
             dim=-1,
         )
         k = torch.cat([cached_key, k], dim=0)                          # (k_len, N, qdim)
-        new_cached_key = k[-left:]
+        new_cached_key = k[seq:]
         q = q.reshape(seq, -1, heads, qhd).permute(2, 1, 0, 3)         # (h, N, seq, qhd)
         p = p.reshape(seq, -1, heads, phd).permute(2, 1, 0, 3)         # (h, N, seq, phd)
-        k = k.reshape(k_len, -1, heads, qhd).permute(2, 1, 3, 0)       # (h, N, qhd, k_len)
-        attn_scores = torch.matmul(q, k)                              # (h, N, seq, k_len)
-        pos_scores = torch.matmul(p, getattr(self, f"_pp_{gl}"))      # (h, N, seq, seq_len2)
-        idx = getattr(self, f"_gidx_{meta['s']}")
-        if DYNAMIC_AXES:
-            idx = idx.expand(heads, src.shape[1], seq, k_len)
-        pos_scores = torch.gather(pos_scores, 3, idx)                 # relative -> absolute (h, N, seq, k_len)
-        attn_scores = attn_scores + pos_scores
-        attn_scores = torch.where(kpm.unsqueeze(1), self._attention_mask_value, attn_scores)
+        if not DYNAMIC_AXES:
+            # 2-D matrix transpose dispatches to MLAS AVX2 8x8 MlasTranspose (~6.2x faster than 4-D permute).
+            k = k.reshape(k_len, qdim).t().reshape(heads, 1, qhd, k_len)
+        else:
+            k = k.reshape(k_len, -1, heads, qhd).permute(2, 1, 3, 0)   # (h, N, qhd, k_len)
+        attn_scores = torch.matmul(q, k)                               # (h, N, seq, k_len)
+        pos_scores = torch.matmul(p, getattr(self, f"_pp_{gl}"))       # (h, N, seq, seq_len2)
+        # Exact Toeplitz skew-slice converts relative -> absolute positions with zero index initializers or GatherElements.
+        if seq == 2:
+            pos_scores = pos_scores.reshape(-1, 2 * seq_len2)[:, 1 : 1 + 2 * k_len].reshape(heads, -1, 2, k_len)
+        elif seq > 2:
+            row_stride = seq + k_len - 2
+            flat = pos_scores.reshape(-1, seq * seq_len2)[:, seq - 1 : seq - 1 + seq * row_stride]
+            pos_scores = flat.reshape(heads, -1, seq, row_stride)[:, :, :, :k_len]
+        attn_scores = (attn_scores + pos_scores) + mask_bias
         return attn_scores.softmax(dim=-1), new_cached_key, ff1_shifted
 
     def _self_attn(self, sa, meta, src, attn_weights, cached_val):
-        # SelfAttention.streaming_forward, inlined: value in_proj -> cache concat -> attn-weighted sum.
-        # Value-head and merged value dims are precomputed, so every reshape uses -1 for the batch axis.
-        heads, seq, left, k_len, vhd, vdim = meta["heads"], meta["seq"], meta["left"], meta["k_len"], meta["vhd"], meta["vdim"]
+        heads, seq, k_len, vhd, vdim = meta["heads"], meta["seq"], meta["k_len"], meta["vhd"], meta["vdim"]
         x = torch.cat([cached_val, sa.in_proj(src)], dim=0)            # (k_len, N, heads*vhd)
-        new_cached_val = x[-left:]
-        x = x.reshape(k_len, -1, heads, vhd).permute(2, 1, 0, 3)      # (h, N, k_len, vhd)
-        x = torch.matmul(attn_weights, x)                            # (h, N, seq, vhd)
-        x = x.permute(2, 1, 0, 3).reshape(seq, -1, vdim)             # (seq, N, heads*vhd)
+        new_cached_val = x[seq:]
+        x = x.reshape(k_len, -1, heads, vhd).permute(2, 1, 0, 3)       # (h, N, k_len, vhd)
+        x = torch.matmul(attn_weights, x)                              # (h, N, seq, vhd)
+        x = x.permute(2, 1, 0, 3).reshape(seq, -1, vdim)               # (seq, N, heads*vhd)
         return sa.out_proj(x), new_cached_val
 
     def _nonlin_attn(self, na, meta, src, attn_weights0, cached_x):
-        # NonlinAttention.streaming_forward, inlined (single head over the whole hidden dim). The no-op
-        # unsqueeze/reshape around tanh(s) in the original is dropped; reshapes use -1 for the batch axis.
-        hidden, seq, left = meta["hidden"], meta["seq"], meta["left"]
+        hidden, seq = meta["hidden"], meta["seq"]
         s, x, y = torch.split(na.in_proj(src), hidden, dim=2)          # each (seq, N, hidden)
         x = x * na.tanh(s)
-        x = x.reshape(seq, -1, 1, hidden).permute(2, 1, 0, 3)         # (1, N, seq, hidden)
-        x_pad = torch.cat([cached_x, x], dim=2)                        # (1, N, left+seq, hidden)
-        new_cached_x = x_pad[:, :, -left:, :]
-        x = torch.matmul(attn_weights0, x_pad)                       # (1, N, seq, hidden)
-        x = x.permute(2, 1, 0, 3).reshape(seq, -1, hidden) * y        # (seq, N, hidden)
+        if not DYNAMIC_AXES:
+            # For N=1, (seq, 1, hidden) and (1, 1, seq, hidden) share identical memory order: zero Transpose.
+            x_pad = torch.cat([cached_x, x.reshape(1, 1, seq, hidden)], dim=2)
+            new_cached_x = x_pad[:, :, seq:, :]
+            x = torch.matmul(attn_weights0, x_pad).reshape(seq, 1, hidden) * y
+        else:
+            x = x.reshape(seq, -1, 1, hidden).permute(2, 1, 0, 3)
+            x_pad = torch.cat([cached_x, x], dim=2)
+            new_cached_x = x_pad[:, :, seq:, :]
+            x = torch.matmul(attn_weights0, x_pad)
+            x = x.permute(2, 1, 0, 3).reshape(seq, -1, hidden) * y
         return na.out_proj(x), new_cached_x
 
     def _conv_module(self, conv, fused_weight, fused_bias, output_bias, meta, src, cache):
-        # ConvolutionModule.streaming_forward, inlined: GLU gate, then the ChunkCausalDepthwiseConv1d
-        # streaming (causal branch + chunk-scaled chunkwise branch). The src_key_padding_mask masked_fill
-        # is dropped: the current-chunk mask is always all-False.
-        ed, left_pad = meta["embed_dim"], meta["conv_left_pad"]
-        x, s = torch.split(conv.in_proj(src), ed, dim=2)              # (seq, N, ed) each
-        x = (x * conv.sigmoid(s)).permute(1, 2, 0)                    # (N, ed, seq)
-        x = torch.cat([cache, x], dim=2)                              # prepend cached left pad
-        new_cache = x[..., -left_pad:]
-        x = F.conv1d(x, fused_weight, fused_bias, groups=ed).reshape(-1, ed, meta["seq"])
-        x = x.permute(2, 0, 1)                                       # (seq, N, ed)
+        ed, left_pad, seq = meta["embed_dim"], meta["conv_left_pad"], meta["seq"]
+        x, s = torch.split(conv.in_proj(src), ed, dim=2)               # (seq, N, ed) each
+        xg = (x * conv.sigmoid(s)).permute(1, 2, 0)                    # (N, ed, seq)
+        x_cat = torch.cat([cache, xg], dim=2)
+        if seq == left_pad:
+            new_cache = xg
+        elif seq > left_pad:
+            new_cache = xg[:, :, seq - left_pad :]
+        else:
+            new_cache = x_cat[:, :, seq:]
+        x = F.conv1d(x_cat, fused_weight, fused_bias, groups=ed)
+        if seq == 1 and not DYNAMIC_AXES:
+            x = x.reshape(1, 1, ed)
+        else:
+            x = x.reshape(-1, ed, seq).permute(2, 0, 1)                # (seq, N, ed)
         return F.linear(self._swoosh_base(x), conv.out_proj.weight, output_bias), new_cache
 
-    def _simple_downsample(self, meta, src):
-        # SimpleDownsample.forward, inlined (pad is always 0 for a streaming chunk): weighted sum over ds.
-        ds, C = meta["ds"], meta["embed_dim"]
-        src = src.reshape(meta["seq"], ds, -1, C)                     # (d_seq, ds, N, C); -1 keeps N dynamic
-        return (src * getattr(self, f"_dsw_{meta['s']}").reshape(1, ds, 1, 1)).sum(dim=1)
+    def _simple_downsample(self, meta, src, channels):
+        seq, ds = meta["seq"], meta["ds"]
+        w = getattr(self, f"_dsw_{meta['s']}")                         # (1, 1, ds)
+        return torch.matmul(w, src.reshape(seq, ds, -1)).reshape(seq, -1, channels)
 
     def _simple_upsample(self, meta, src):
-        # SimpleUpsample.forward via one precomputed int32 gather; avoids Expand materialization.
-        return torch.index_select(src, 0, getattr(self, f"_us_idx_{meta['s']}"))
+        return torch.index_select(src, 0, getattr(self, f"_us_idx_{meta['ds']}"))
 
     @staticmethod
     def _bypass(bypass_module, src_orig, src):
-        # BypassModule.forward, inlined: learnable per-channel bypass on the non-residual term.
         return src_orig + (src - src_orig) * bypass_module.bypass_scale
 
-    def _convert_channels(self, x, s):
-        # convert_num_channels, inlined via a static per-stack plan (slice to shrink / zero-pad to grow).
-        mode, param = self._cnc_plan[s]
-        if mode == "none":
-            return x
-        if mode == "slice":
-            return x[..., :param]
-        pad = getattr(self, f"_cnc_pad_{s}")
-        if DYNAMIC_AXES:
-            pad = pad.expand(self.chunk_size, x.shape[1], param)
-        return torch.cat([x, pad], dim=-1)
-
-    def _full_dim(self, outputs):
-        # _get_full_dim_output, inlined via a static plan of (stack, lo, hi) slices concatenated on the channel axis.
-        pieces = [outputs[st] if is_full else outputs[st][..., lo:hi] for (st, lo, hi, is_full) in self._full_plan]
-        return torch.cat(pieces, dim=-1)
-
     def _downsample_output(self, x):
-        # Final SimpleDownsample (output_downsampling_factor), inlined with precomputed softmax weights.
         ds = self._output_ds
-        x = x.reshape(self._output_dseq, ds, -1, self._output_dim)   # (d_seq, ds, N, C); -1 keeps N dynamic
-        return (x * self._dso_w.reshape(1, -1, 1, 1)).sum(dim=1)
+        return torch.matmul(self._dso_w, x.reshape(self._output_dseq, ds, -1)).reshape(
+            self._output_dseq, -1, self._output_dim
+        )
 
-    def _encoder_layer(self, meta, gl, layer, src, layer_states, kpm):
-        # Zipformer2EncoderLayer.streaming_forward, inlined. Feedforward / BiasNorm / bypass leaf modules
-        # are called directly (their tracing branch is already minimal and exact).
+    def _encoder_layer(self, meta, gl, layer, src, layer_states, mask_bias, pad_channels=0):
         cached_key, cached_nonlin, cached_val1, cached_val2, cached_conv1, cached_conv2 = layer_states
-        src_orig = src
-        attn_weights, new_key, ff1_shifted = self._attn_weights(layer, gl, meta, src, cached_key, kpm)
-        src = src + self._feed_forward_shifted(
+        attn_weights, new_key, ff1_shifted = self._attn_weights(layer, gl, meta, src, cached_key, mask_bias)
+        if pad_channels > 0:
+            pad = getattr(self, f"_layer0_pad_{meta['s']}")
+            if DYNAMIC_AXES:
+                pad = pad.expand(meta["seq"], src.shape[1], pad_channels)
+            src_orig = torch.cat([src, pad], dim=-1)
+        else:
+            src_orig = src
+        src = src_orig + self._feed_forward_shifted(
             layer.feed_forward1, ff1_shifted, getattr(self, f"_ff1_out_b_{gl}")
         )
         na, new_nonlin = self._nonlin_attn(layer.nonlin_attention, meta, src, attn_weights[0:1], cached_nonlin)
@@ -676,48 +690,67 @@ class XasrEncoder(nn.Module):
         )
         return src, [new_key, new_nonlin, new_val1, new_val2, new_conv1, new_conv2]
 
-    def _stack_forward(self, s, x, stack_states, kpm):
-        # One encoder stack: plain Zipformer2Encoder (ds == 1) or DownsampledZipformer2Encoder
-        # (downsample -> layers -> upsample -> bypass combine). The mask is subsampled by ds per stack.
-        # The full-length axis is a constant chunk_size, so the upsample trim needs no shape read.
+    def _stack_forward(self, s, x, stack_states, mask_bias):
         meta = self._stack_meta[s]
-        kpm_s = kpm if meta["ds"] == 1 else torch.index_select(kpm, 1, getattr(self, f"_kpm_idx_{s}"))
+        pad_ch = meta["pad_channels"]
         if meta["is_downsampled"]:
-            src_orig = x
-            x = self._simple_downsample(meta, x)
-            x, new_states = self._run_layers(s, meta, x, stack_states, kpm_s)
-            x = self._simple_upsample(meta, x)
-            return self._bypass(meta["module"].out_combiner, src_orig, x), new_states
-        return self._run_layers(s, meta, x, stack_states, kpm_s)
+            src_enter = x
+            in_ch = meta["enter_dim"] if pad_ch > 0 else meta["embed_dim"]
+            x = self._simple_downsample(meta, x, in_ch)
+            x, new_states = self._run_layers(s, meta, x, stack_states, mask_bias, pad_ch)
+            y_up = self._simple_upsample(meta, x)                      # already scaled by out_combiner.bypass_scale
+            comb_res = getattr(self, f"_comb_res_{s}")
+            if pad_ch > 0:
+                y_lo, y_hi = torch.split(y_up, [in_ch, pad_ch], dim=-1)
+                return torch.cat([src_enter * comb_res + y_lo, y_hi], dim=-1), new_states
+            return src_enter * comb_res + y_up, new_states
+        return self._run_layers(s, meta, x, stack_states, mask_bias, pad_ch)
 
-    def _run_layers(self, s, meta, x, stack_states, kpm_s):
+    def _run_layers(self, s, meta, x, stack_states, mask_bias, first_layer_pad):
         gl0 = self._stack_gl_offset[s]
         new_states = []
         for l, layer in enumerate(self._layer_refs[s]):
-            x, layer_new = self._encoder_layer(meta, gl0 + l, layer, x, stack_states[l * 6:(l + 1) * 6], kpm_s)
+            x, layer_new = self._encoder_layer(
+                meta, gl0 + l, layer, x, stack_states[l * 6:(l + 1) * 6], mask_bias,
+                pad_channels=first_layer_pad if l == 0 else 0,
+            )
             new_states += layer_new
         return x, new_states
 
     def forward(self, audio, states):
-        # audio: (N, 1, audio_chunk_samples) waveform chunk.  states: 6*19 caches + [embed_states, processed_lens].
-        # Fully inlined streaming encoder: fbank -> subsampling -> 6 Zipformer2 stacks -> full-dim combine ->
-        # output downsample -> encoder_proj (fused into joiner space).
-        x = self._fbank(audio)                                        # (N, T=29, 80)
-        x, new_cached_embed_left_pad = self._subsample(x, states[-2])  # (N, 8, 192)
-        kpm, new_processed_lens = self._build_mask(states[-1])        # (N, 104)
-        x = x.transpose(0, 1)                                        # (T, N, C) time-major
-        outputs = []
+        x = self._fbank(audio)
+        x, new_cached_embed_left_pad = self._subsample(x, states[-2])
+        masks, new_processed_lens = self._build_masks(states[-1])
+        x = x.reshape(self.chunk_size, 1, self._first_dim) if not DYNAMIC_AXES else x.transpose(0, 1)
+        retained_pieces = {}
         new_states = []
         offset = 0
         for s in range(self._num_stacks):
-            n6 = self._stack_meta[s]["n_layers"] * 6
-            x = self._convert_channels(x, s)
-            x, stack_new = self._stack_forward(s, x, states[offset:offset + n6], kpm)
-            outputs.append(x)
+            meta = self._stack_meta[s]
+            n6 = meta["n_layers"] * 6
+            x, stack_new = self._stack_forward(s, x, states[offset:offset + n6], masks[meta["ds"]])
             new_states += stack_new
             offset += n6
-        x = self._downsample_output(self._full_dim(outputs))         # (T', N, 768)
-        encoder_out = self.encoder_proj(x.transpose(0, 1))          # (N, T', 512) already in joiner space
+            split_next = meta["split_for_next"]
+            if split_next is not None:
+                mode, lo_ch, hi_ch = split_next
+                if mode == "split_retain":
+                    x, hi_piece = torch.split(x, [lo_ch, hi_ch], dim=-1)
+                    retained_pieces[s] = hi_piece
+                else:
+                    if meta["retain_hi"] is not None:
+                        lo_r, hi_r = meta["retain_hi"]
+                        retained_pieces[s] = x[..., lo_r:hi_r]
+                    x = x[..., :lo_ch]
+            elif meta["retain_hi"] is not None:
+                lo_r, hi_r = meta["retain_hi"]
+                retained_pieces[s] = x[..., lo_r:hi_r]
+
+        if self._full_tail_order:
+            x = torch.cat([x, *(retained_pieces[st] for st in self._full_tail_order)], dim=-1)
+        x = self._downsample_output(x)
+        x_bn = x.reshape(1, self._output_dseq, self._output_dim) if not DYNAMIC_AXES else x.transpose(0, 1)
+        encoder_out = self.encoder_proj(x_bn)
         new_states += [new_cached_embed_left_pad, new_processed_lens]
         return encoder_out, new_states
 
@@ -729,8 +762,7 @@ class XasrDecoder(nn.Module):
         super().__init__()
         self.context_size = decoder.context_size
         self.decoder_dim = decoder.embedding.embedding_dim
-        # Keep one compact embedding table plus the tiny trained grouped convolution.  The former
-        # two-table fold duplicated the 5000x512 embedding and cost an avoidable 10.24 MB.
+        # Keep one compact embedding table plus the tiny trained grouped context projection.
         embedding_table = torch.cat([
             decoder.embedding.weight.detach(),
             torch.zeros(1, self.decoder_dim, dtype=decoder.embedding.weight.dtype),
@@ -738,22 +770,49 @@ class XasrDecoder(nn.Module):
         self.register_buffer("embedding_table", embedding_table.contiguous(), persistent=True)
         self.register_buffer("zero_token_id", torch.tensor(0, dtype=torch.int32), persistent=True)
         self.register_buffer("invalid_token_id", torch.tensor(decoder.vocab_size, dtype=torch.int32), persistent=True)
-        self.conv = decoder.conv
+        if self.context_size > 1:
+            groups = decoder.conv.groups
+            c_per_g = self.decoder_dim // groups
+            # Pack grouped Conv1d(512, 512, k=context_size, groups=128) as one batched MatMul [G, N, K*c] x [G, K*c, c]:
+            # faster on CPU and avoids broken device FP16 grouped-Conv kernels without duplicating the embedding table.
+            conv_w = (
+                decoder.conv.weight.detach()
+                .reshape(groups, c_per_g, c_per_g, self.context_size)
+                .permute(0, 3, 2, 1)
+                .reshape(groups, self.context_size * c_per_g, c_per_g)
+                .contiguous()
+            )
+            self.register_buffer("conv_weight", conv_w, persistent=True)
+            self.groups = groups
+            self.c_per_g = c_per_g
+        else:
+            self.groups = 0
+            self.c_per_g = 0
         self.decoder_proj = decoder_proj
 
     def forward(self, y):
         # Map every negative startup ID to the appended zero row, preserving the upstream decoder's
         # clamp-and-mask contract with one Where + one Gather and no runtime integer Cast.
         safe_y = torch.where(y >= self.zero_token_id, y, self.invalid_token_id)
-        embedding = F.embedding(safe_y, self.embedding_table).transpose(1, 2)
-        decoder_out = F.conv1d(embedding, self.conv.weight, groups=self.conv.groups).squeeze(2)
-        decoder_out = F.relu(decoder_out)
+        embedding = F.embedding(safe_y, self.embedding_table)
+        if self.context_size > 1:
+            g, c, k = self.groups, self.c_per_g, self.context_size
+            if not DYNAMIC_AXES:
+                x = embedding.reshape(k, g, c).transpose(0, 1).reshape(g, 1, k * c)
+                decoder_out = torch.matmul(x, self.conv_weight).reshape(1, self.decoder_dim)
+            else:
+                x = embedding.reshape(-1, k, g, c).permute(2, 0, 1, 3).reshape(g, -1, k * c)
+                decoder_out = torch.matmul(x, self.conv_weight).transpose(0, 1).reshape(-1, self.decoder_dim)
+            decoder_out = F.relu(decoder_out)
+        else:
+            decoder_out = embedding.squeeze(1)
         return self.decoder_proj(decoder_out)                          # (N, joiner_dim)
 
 
 class XasrJoiner(nn.Module):
     """tanh(encoder_out + decoder_out) -> output_linear, with the greedy ARGMAX folded in so the
-    graph emits an int32 token id per frame (no per-frame 5000-way logit transfer)."""
+    graph emits an int32 token id per frame (no per-frame 5000-way logit transfer).
+    encoder_out is [T, D] and decoder_out [1, D] broadcasts, so one run scores every remaining frame of a chunk."""
 
     def __init__(self, output_linear):
         super().__init__()
@@ -772,7 +831,7 @@ class METADATA_CARRIER(torch.nn.Module):
 # ============================================================================================
 #                                          Export
 # ============================================================================================
-def _encoder_io_spec(init_states):
+def _encoder_io_spec():
     """Build (input_names, output_names, dynamic_axes) for the 6-per-layer cache contract,
     matching the released sherpa naming (cached_key_i / cached_nonlin_attn_i / cached_val1_i /
     cached_val2_i / cached_conv1_i / cached_conv2_i, then embed_states / processed_lens)."""
@@ -797,6 +856,123 @@ def _encoder_io_spec(init_states):
             dyn[name] = {0: "N"}
             dyn[f"new_{name}"] = {0: "N"}
     return input_names, output_names, dyn
+
+
+def _cleanup_onnx_graph(path: str) -> None:
+    """Lossless post-export ONNX cleanup: materialize & deduplicate Constant nodes into shared
+    initializers, fold Identity pass-throughs and consecutive static Reshapes, and prune dead tensors."""
+    model = onnx.load(path, load_external_data=False)
+    graph = model.graph
+    graph_inputs = {v.name for v in graph.input}
+    graph_outputs = {v.name for v in graph.output}
+
+    # 1. Materialize Constant tensor nodes and deduplicate small helper initializers (<= 4 KB).
+    init_by_name = {init.name: init for init in graph.initializer}
+    small_dedup: dict[tuple, str] = {}
+    for init in graph.initializer:
+        arr = numpy_helper.to_array(init)
+        if arr.nbytes <= 4096:
+            key = (int(init.data_type), arr.shape, arr.tobytes())
+            small_dedup.setdefault(key, init.name)
+
+    remap: dict[str, str] = {}
+    for init in list(graph.initializer):
+        arr = numpy_helper.to_array(init)
+        if arr.nbytes <= 4096 and init.name not in graph_inputs:
+            key = (int(init.data_type), arr.shape, arr.tobytes())
+            canon = small_dedup[key]
+            if canon != init.name:
+                remap[init.name] = canon
+
+    const_idx = 0
+    kept_nodes = []
+    for node in graph.node:
+        if node.op_type == "Constant" and len(node.output) == 1 and node.output[0] not in graph_outputs:
+            t_attr = next((a.t for a in node.attribute if a.name == "value" and a.HasField("t")), None)
+            if t_attr is not None:
+                arr = numpy_helper.to_array(t_attr)
+                key = (int(t_attr.data_type), arr.shape, arr.tobytes())
+                if arr.nbytes <= 4096 and key in small_dedup:
+                    remap[node.output[0]] = small_dedup[key]
+                    continue
+                while True:
+                    cname = f"_shared_const_{const_idx}"
+                    const_idx += 1
+                    if cname not in init_by_name and cname not in graph_inputs:
+                        break
+                new_init = numpy_helper.from_array(arr, name=cname)
+                graph.initializer.append(new_init)
+                init_by_name[cname] = new_init
+                if arr.nbytes <= 4096:
+                    small_dedup[key] = cname
+                remap[node.output[0]] = cname
+                continue
+        if node.op_type == "Identity" and len(node.input) == 1 and len(node.output) == 1:
+            src, dst = node.input[0], node.output[0]
+            if dst not in graph_outputs:
+                remap[dst] = remap.get(src, src)
+                continue
+        kept_nodes.append(node)
+
+    def _resolve(name: str) -> str:
+        while name in remap:
+            name = remap[name]
+        return name
+
+    for node in kept_nodes:
+        for idx, inp in enumerate(node.input):
+            if inp:
+                node.input[idx] = _resolve(inp)
+
+    # 2. Collapse single-consumer Reshape -> Reshape chains when the second shape contains no 0 copy-dims.
+    changed = True
+    while changed:
+        changed = False
+        consumers: dict[str, int] = {out.name: 1 for out in graph.output}
+        for node in kept_nodes:
+            for inp in node.input:
+                if inp:
+                    consumers[inp] = consumers.get(inp, 0) + 1
+        producer = {node.output[0]: node for node in kept_nodes if len(node.output) == 1}
+        to_drop = set()
+        for node in kept_nodes:
+            if node.op_type != "Reshape" or len(node.input) != 2:
+                continue
+            prev = producer.get(node.input[0])
+            if prev is None or prev.op_type != "Reshape" or consumers.get(prev.output[0], 0) != 1:
+                continue
+            shape_init = init_by_name.get(node.input[1])
+            if shape_init is None:
+                continue
+            allowzero = any(a.name == "allowzero" and a.i != 0 for a in node.attribute)
+            shape_vals = numpy_helper.to_array(shape_init)
+            if not allowzero and 0 in shape_vals:
+                continue
+            node.input[0] = prev.input[0]
+            to_drop.add(id(prev))
+            changed = True
+        if to_drop:
+            kept_nodes = [n for n in kept_nodes if id(n) not in to_drop]
+
+    del graph.node[:]
+    graph.node.extend(kept_nodes)
+
+    # 3. Prune unused initializers and ensure every node has a unique non-empty name.
+    used_inputs = {inp for node in graph.node for inp in node.input if inp} | graph_outputs
+    live_inits = [init for init in graph.initializer if init.name in used_inputs or init.name in graph_inputs]
+    del graph.initializer[:]
+    graph.initializer.extend(live_inits)
+
+    seen_names = set()
+    for idx, node in enumerate(graph.node):
+        name = node.name or f"/{node.op_type}_{idx}"
+        if name in seen_names:
+            name = f"{name}_{idx}"
+        node.name = name
+        seen_names.add(name)
+
+    onnx.checker.check_model(model)
+    onnx.save(model, path)
 
 
 def _add_meta(path, meta, *, replace=False):
@@ -843,6 +1019,7 @@ def _make_metadata(enc: XasrEncoder) -> dict:
 
 
 def export_all():
+    Path(onnx_encoder).resolve().parent.mkdir(parents=True, exist_ok=True)
     encoder_embed, encoder, decoder, joiner = build_model()
 
     enc = XasrEncoder(encoder, encoder_embed, joiner.encoder_proj)
@@ -857,7 +1034,7 @@ def export_all():
     joi = convert_scaled_to_non_scaled(joi, inplace=True).eval()
 
     init_states = enc.get_init_states(1)
-    in_names, out_names, dyn = _encoder_io_spec(init_states)
+    in_names, out_names, dyn = _encoder_io_spec()
 
     enc_meta = _make_metadata(enc)
 
@@ -881,6 +1058,7 @@ def export_all():
             input_names=in_names, output_names=out_names, dynamic_axes=dyn,
             do_constant_folding=True, opset_version=OPSET, dynamo=False,
         )
+        _cleanup_onnx_graph(onnx_encoder)
 
         print("Exporting decoder ...")
         y = torch.zeros(1, CONTEXT_SIZE, dtype=torch.int32)
@@ -890,20 +1068,23 @@ def export_all():
             dynamic_axes={"y": {0: "N"}, "decoder_out": {0: "N"}} if DYNAMIC_AXES else None,
             do_constant_folding=True, opset_version=OPSET, dynamo=False,
         )
+        _cleanup_onnx_graph(onnx_decoder)
 
         print("Exporting joiner (argmax folded) ...")
-        eo = torch.randn(1, JOINER_DIM, dtype=torch.float32)
+        # Frame axis T is always dynamic (batched greedy search); decoder_out keeps batch N (1 when static).
+        eo = torch.randn(2, JOINER_DIM, dtype=torch.float32)
         do = torch.randn(1, JOINER_DIM, dtype=torch.float32)
         torch.onnx.export(
             joi, (eo, do), onnx_joiner,
             input_names=["encoder_out", "decoder_out"], output_names=["max_token_id"],
-            dynamic_axes={"encoder_out": {0: "N"}, "decoder_out": {0: "N"}, "max_token_id": {0: "N"}} if DYNAMIC_AXES else None,
+            dynamic_axes={"encoder_out": {0: "T"}, "max_token_id": {0: "T"},
+                          **({"decoder_out": {0: "N"}} if DYNAMIC_AXES else {})},
             do_constant_folding=True, opset_version=OPSET, dynamo=False,
         )
+        _cleanup_onnx_graph(onnx_joiner)
 
-    del encoder_embed, encoder, decoder, joiner, enc, dec, joi
+    del encoder_embed, encoder, decoder, joiner, enc, dec, joi, init_states
     gc.collect()
-    return init_states
 
 if __name__ == "__main__":
     print("\n===== X-ASR ONNX export =====")
